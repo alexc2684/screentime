@@ -15,11 +15,13 @@ enum Issue: String, Error {
 private func pairs(_ url: URL, _ sql: String) throws -> [(String,String)] {
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
-    guard sqlite3_open_v2(url.absoluteString + "?mode=ro&immutable=1",&db,
+    guard sqlite3_open_v2(url.absoluteString + "?mode=ro",&db,
         SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW,nil) == SQLITE_OK else {
         if access(url.path,R_OK) != 0 && errno == ENOENT { throw Issue.waiting }
         throw Issue.access
     }
+    sqlite3_busy_timeout(db,750)
+    sqlite3_exec(db,"PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;",nil,nil,nil)
     var s: OpaquePointer?
     defer { sqlite3_finalize(s) }
     guard sqlite3_prepare_v2(db,sql,-1,&s,nil) == SQLITE_OK else { throw Issue.schema }
@@ -42,16 +44,41 @@ func phones(_ peers: [(String,String)], _ models: [(String,String)]) -> Set<Stri
     return Set(peers.compactMap { (id,ids) in accepted.contains(ids.lowercased()) ? id.lowercased() : nil })
 }
 
+// On some systems synced phone intervals live in Knowledge rather than Biome.
+// Fetch only /app/usage rows with a positive iPhone match. No local Mac rows.
+private func remoteUsage(_ knowledge: URL, now: Int) throws -> [Span] {
+    let cutoff = now-windowSeconds-Int(Date.timeIntervalBetween1970AndReferenceDate)
+    let rows = try pairs(knowledge,"""
+        SELECT o.ZVALUESTRING, printf('%lld,%lld',round(o.ZSTARTDATE),round(o.ZENDDATE))
+        FROM ZOBJECT o JOIN ZSOURCE s ON s.Z_PK=o.ZSOURCE
+        WHERE o.ZSTREAMNAME='/app/usage' AND s.ZDEVICEID IS NOT NULL
+          AND s.ZDEVICEID != '' AND o.ZENDDATE > \(cutoff)
+          AND s.ZDEVICEID IN (SELECT ZDEVICEID FROM ZSYNCPEER WHERE ZMODEL GLOB 'iPhone*')
+        ORDER BY o.ZSTARTDATE DESC LIMIT 100000
+        """)
+    let epoch = Int(Date.timeIntervalBetween1970AndReferenceDate)
+    return rows.compactMap { app,times in
+        let pair = times.split(separator:",").compactMap { Int($0) }
+        guard pair.count == 2, pair[0] > 0, pair[1] <= now-epoch,
+              pair[0] < pair[1], pair[1]-pair[0] <= 21600,
+              app.range(of:"^[A-Za-z0-9._-]{1,255}$",options:.regularExpression) != nil else { return nil }
+        return Span(start:max(now-windowSeconds,pair[0]+epoch),end:pair[1]+epoch,app:app)
+    }
+}
+
 func scan(_ library: URL, now: Int) throws -> Snapshot {
-    let peers = try pairs(library.appendingPathComponent("Biome/sync/sync.db"),
+    let sync = library.appendingPathComponent("Biome/sync/sync.db")
+    let knowledge = library.appendingPathComponent("Application Support/Knowledge/knowledgeC.db")
+    let peers = try pairs(sync,
                           "SELECT device_identifier,ids_device_identifier FROM DevicePeer")
-    let models = try pairs(library.appendingPathComponent("Application Support/Knowledge/knowledgeC.db"),
+    let models = try pairs(knowledge,
                           "SELECT ZRAPPORTID,ZMODEL FROM ZSYNCPEER WHERE ZMODEL IS NOT NULL")
-    let approved = phones(peers,models)
-    guard !approved.isEmpty else { throw Issue.unknown }
+    let direct = (try? pairs(sync,"SELECT device_identifier,model FROM DevicePeer WHERE model GLOB 'iPhone*'")) ?? []
+    let approved = phones(peers,models).union(direct.map { $0.0.lowercased() })
     let remote = library.appendingPathComponent("Biome/streams/restricted/App.InFocus/remote")
     let fm = FileManager.default
-    let dirs = try fm.contentsOfDirectory(at:remote,includingPropertiesForKeys:nil)
+    let dirs = (try? fm.contentsOfDirectory(at:remote,includingPropertiesForKeys:nil)) ?? []
+    var eventCount = 0, segmentCount = 0, latest = 0, recent = 0
     var spans = [Span](), skipped = 0, count = 0, bytesRead = 0
     for dir in dirs where approved.contains(dir.lastPathComponent.lowercased()) {
         let attrs = try dir.resourceValues(forKeys:[.isSymbolicLinkKey,.isDirectoryKey])
@@ -61,6 +88,7 @@ func scan(_ library: URL, now: Int) throws -> Snapshot {
         let segments = try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil)
             .filter { UInt64($0.lastPathComponent) != nil }
             .sorted { (UInt64($0.lastPathComponent) ?? 0) < (UInt64($1.lastPathComponent) ?? 0) }
+        segmentCount += segments.count
         for f in segments {
             let meta = try f.resourceValues(forKeys:[.isSymbolicLinkKey,.isRegularFileKey,.fileSizeKey])
             guard meta.isSymbolicLink == false, meta.isRegularFile == true,
@@ -75,12 +103,20 @@ func scan(_ library: URL, now: Int) throws -> Snapshot {
             events += parseSegment(Array(data),skipped:&skipped)
             guard events.count <= 1_000_000 else { throw Issue.bounded }
         }
+        eventCount += events.count
+        latest = max(latest,events.map { $0.time }.max() ?? 0)
+        recent += events.filter { $0.time >= now-windowSeconds && $0.time <= now }.count
         spans += stitch(events,now:now,skipped:&skipped)
     }
-    guard count > 0 else { throw Issue.waiting }
+    if spans.isEmpty, let fallback = try? remoteUsage(knowledge,now:now), !fallback.isEmpty {
+        spans = fallback
+        count = max(1,count)
+    }
+    guard count > 0 else { throw approved.isEmpty ? Issue.unknown : Issue.waiting }
+    let details = " [segments=\(segmentCount), events=\(eventCount), recent=\(recent), last=\(latest), peers=\(dirs.count)]"
     let state = spans.isEmpty ? (skipped > 0 ? Issue.damaged.rawValue : Issue.incomplete.rawValue)
                               : (skipped > 0 ? "Partial" : "Ready")
-    return Snapshot(generated:now,status:state,phoneCount:count,skipped:skipped,spans:spans.sorted{$0.start<$1.start})
+    return Snapshot(generated:now,status:spans.isEmpty ? state+details : state,phoneCount:count,skipped:skipped,spans:spans.sorted{$0.start<$1.start})
 }
 
 func save(_ snapshot: Snapshot, in folder: URL) throws {

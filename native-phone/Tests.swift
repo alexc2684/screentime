@@ -74,6 +74,18 @@ func makeDB(_ url:URL, _ sql:String) {
             precondition(parseSegment(corrupt,skipped:&skipped).isEmpty)
             precondition(parseSegment(fixture(t,true,"org.test",v2:v,state:3),skipped:&skipped).isEmpty)
         }
+        try fm.removeItem(at:root.appendingPathComponent(stream+"good"))
+        makeDB(root.appendingPathComponent("Application Support/Knowledge/knowledgeC.db"),"""
+        ALTER TABLE ZSYNCPEER ADD COLUMN ZDEVICEID TEXT;
+        UPDATE ZSYNCPEER SET ZDEVICEID=ZRAPPORTID;
+        CREATE TABLE ZOBJECT(ZVALUESTRING TEXT,ZSTREAMNAME TEXT,ZSOURCE INTEGER,ZSTARTDATE REAL,ZENDDATE REAL);
+        CREATE TABLE ZSOURCE(Z_PK INTEGER,ZDEVICEID TEXT);
+        INSERT INTO ZSOURCE VALUES (1,'g'),(2,'m'),(3,'t'),(4,NULL);
+        INSERT INTO ZOBJECT SELECT 'app.test','/app/usage',Z_PK,788918400,788918430 FROM ZSOURCE;
+        """)
+        let legacy = try scan(root,now:t+300)
+        precondition(legacy.spans == [Span(start:t,end:t+30,app:"app.test")])
+        print("PASS: Apple legacy database filters Mac and iPad")
         print("PASS: SEGB 1/2, iPhone only, damaged/deleted rows, 14 days, open sessions, private snapshot, Mac overlap")
     }
 }

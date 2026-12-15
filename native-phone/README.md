@@ -16,7 +16,7 @@ Ask Codex to read Dayflow's timeline and pass active Mac intervals to phone_usag
 
 ## Privacy and limits
 
-The collector reads Apple's sync metadata and iPhone App.InFocus records every 15 minutes. It only queries peer model metadata from Knowledge. No network requests, account identifiers, phone names, screenshots, or web addresses are included in the snapshot. New phones must have iPhone model metadata. Apple can change these formats. Sessions still open or longer than six hours are omitted. App identifiers are displayed as recorded. This estimate may differ from Apple's totals.
+The collector reads Apple's sync metadata and iPhone App.InFocus records every 15 minutes. It also checks Knowledge for iPhone model metadata and, if no Biome sessions were available, synced iPhone app usage. No network requests, account identifiers, phone names, screenshots, or web addresses are included in the snapshot. New phones must have iPhone model metadata. Apple can change these formats. Sessions still open or longer than six hours are omitted. App identifiers are displayed as recorded. This estimate may differ from Apple's totals.
 
 The collector replaces a local, unencrypted owner-only snapshot at `~/Library/Application Support/PhoneTime/recent.json` with up to 14 days of completed activity each refresh. When stopped the last snapshot remains. The stdio reader reads this one file. The reader does not contact Dayflow or Google. Results requested by an assistant enter that assistant's conversation. Check sync status, skipped records and latest session time. No synced data means unknown usage.
 
