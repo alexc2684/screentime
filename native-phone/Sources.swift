@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SQLite3
 import Darwin
 
@@ -36,14 +37,6 @@ private func pairs(_ url: URL, _ sql: String) throws -> [(String,String)] {
     }
 }
 
-// Require model evidence. A platform code or a display name alone can also mean iPad.
-func phones(_ peers: [(String,String)], _ models: [(String,String)]) -> Set<String> {
-    let accepted = Set(models.compactMap { (id,model) in
-        model.hasPrefix("iPhone") && !id.isEmpty ? id.lowercased() : nil
-    })
-    return Set(peers.compactMap { (id,ids) in accepted.contains(ids.lowercased()) ? id.lowercased() : nil })
-}
-
 // On some systems synced phone intervals live in Knowledge rather than Biome.
 // Fetch only /app/usage rows with a positive iPhone match. No local Mac rows.
 private func remoteUsage(_ knowledge: URL, now: Int) throws -> [Span] {
@@ -66,18 +59,61 @@ private func remoteUsage(_ knowledge: URL, now: Int) throws -> [Span] {
     }
 }
 
-func scan(_ library: URL, now: Int) throws -> Snapshot {
+// Device names stay in the local chooser. Remember only a digest of the chosen peer.
+struct Candidate {
+    let name: String
+    let model: String
+    let digest: String
+    let modified: Date?
+    let selectable: Bool
+}
+func deviceDigest(_ id: String) -> String {
+    SHA256.hash(data:Data(id.lowercased().utf8)).map { String(format:"%02x",$0) }.joined()
+}
+func scan(_ library: URL, now: Int, pin: String? = nil, choices: (([Candidate])->Void)? = nil) throws -> Snapshot {
     let sync = library.appendingPathComponent("Biome/sync/sync.db")
     let knowledge = library.appendingPathComponent("Application Support/Knowledge/knowledgeC.db")
     let peers = try pairs(sync,
                           "SELECT device_identifier,ids_device_identifier FROM DevicePeer")
     let models = try pairs(knowledge,
                           "SELECT ZRAPPORTID,ZMODEL FROM ZSYNCPEER WHERE ZMODEL IS NOT NULL")
-    let direct = (try? pairs(sync,"SELECT device_identifier,model FROM DevicePeer WHERE model GLOB 'iPhone*'")) ?? []
-    let approved = phones(peers,models).union(direct.map { $0.0.lowercased() })
+    let direct = (try? pairs(sync,"SELECT device_identifier,model FROM DevicePeer WHERE model IS NOT NULL")) ?? []
+    let ios = (try? pairs(sync,"SELECT device_identifier,coalesce(name,'') FROM DevicePeer WHERE platform=2")) ?? []
+    var known = [String:String]()
+    for (id,ids) in peers where !ids.isEmpty {
+        for (link,model) in models where !model.isEmpty && link.lowercased()==ids.lowercased() {
+            known[id.lowercased()] = model
+        }
+    }
+    // Some macOS releases put OS builds (e.g. 23A123) in DevicePeer.model.
+    for (id,model) in direct where model.hasPrefix("iPhone") || model.hasPrefix("iPad") {
+        if known[id.lowercased()] == nil || model.hasPrefix("iPad") { known[id.lowercased()] = model }
+    }
+    var approved = Set(known.filter{$0.value.hasPrefix("iPhone")}.keys)
+    var pinned = Set<String>()
+    let iosPeers = Set(ios.map { $0.0.lowercased() })
     let remote = library.appendingPathComponent("Biome/streams/restricted/App.InFocus/remote")
     let fm = FileManager.default
     let dirs = (try? fm.contentsOfDirectory(at:remote,includingPropertiesForKeys:nil)) ?? []
+    var candidates = [Candidate]()
+    for dir in dirs {
+        let id = dir.lastPathComponent.lowercased()
+        guard let peer = ios.first(where:{$0.0.lowercased()==id}) else { continue }
+        let model = known[id] ?? ""
+        let allow = model.isEmpty || model.hasPrefix("iPhone")
+        let digest = deviceDigest(id)
+        if allow && pin == digest { pinned.insert(id) }
+        let attrs = try? dir.resourceValues(forKeys:[.isSymbolicLinkKey,.isDirectoryKey])
+        guard attrs?.isDirectory == true, attrs?.isSymbolicLink == false else { continue }
+        let files = (try? fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil)) ?? []
+        let modified = files.filter { UInt64($0.lastPathComponent) != nil }
+            .compactMap { try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate }.max()
+        candidates.append(Candidate(name:String(peer.1.prefix(80)),model:model,digest:digest,modified:modified,selectable:allow))
+    }
+    choices?(candidates)
+    if !pinned.isEmpty { approved = pinned }
+    let mobileCount = dirs.filter{iosPeers.contains($0.lastPathComponent.lowercased())}.count
+    let pinnedCount = dirs.filter{pinned.contains($0.lastPathComponent.lowercased())}.count
     var eventCount = 0, segmentCount = 0, latest = 0, recent = 0
     var spans = [Span](), skipped = 0, count = 0, bytesRead = 0
     for dir in dirs where approved.contains(dir.lastPathComponent.lowercased()) {
@@ -108,12 +144,13 @@ func scan(_ library: URL, now: Int) throws -> Snapshot {
         recent += events.filter { $0.time >= now-windowSeconds && $0.time <= now }.count
         spans += stitch(events,now:now,skipped:&skipped)
     }
-    if spans.isEmpty, let fallback = try? remoteUsage(knowledge,now:now), !fallback.isEmpty {
+    let backup = spans.isEmpty && pin == nil ? try? remoteUsage(knowledge,now:now) : nil
+    if let fallback = backup, !fallback.isEmpty {
         spans = fallback
         count = max(1,count)
     }
     guard count > 0 else { throw approved.isEmpty ? Issue.unknown : Issue.waiting }
-    let details = " [segments=\(segmentCount), events=\(eventCount), recent=\(recent), last=\(latest), peers=\(dirs.count)]"
+    let details = " [segments=\(segmentCount), events=\(eventCount), recent=\(recent), last=\(latest), peers=\(dirs.count), mobile=\(mobileCount), matched=\(pinnedCount), bytes=\(bytesRead), fallback=\(backup?.count ?? -1)]"
     let state = spans.isEmpty ? (skipped > 0 ? Issue.damaged.rawValue : Issue.incomplete.rawValue)
                               : (skipped > 0 ? "Partial" : "Ready")
     return Snapshot(generated:now,status:spans.isEmpty ? state+details : state,phoneCount:count,skipped:skipped,spans:spans.sorted{$0.start<$1.start})

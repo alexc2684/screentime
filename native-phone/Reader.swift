@@ -22,6 +22,10 @@ func report(_ sample: Snapshot, args: JSON, now: Int) throws -> JSON {
     let phone = clip(sample.spans,a,b)
     data["window_start"] = stamp(a)
     data["window_end"] = stamp(b)
+    guard !phone.isEmpty else {
+        data["coverage_note"] = "No synced iPhone sessions in this window. Usage is unknown."
+        return data
+    }
     data["phone_seconds"] = total(phone)
     data["sessions"] = phone.count
     let byApp = Dictionary(grouping:phone,by:{$0.app})

@@ -54,6 +54,21 @@ func makeDB(_ url:URL, _ sql:String) {
         let s: Snapshot
         do { s = try scan(root,now:t+300) } catch { print(error); exit(1) }
         precondition(s.spans == [Span(start:t,end:t+60,app:"org.demo.good")] && s.phoneCount == 1 && s.skipped == 0)
+        makeDB(root.appendingPathComponent("Biome/sync/sync.db"),"""
+        ALTER TABLE DevicePeer ADD COLUMN platform INTEGER;
+        ALTER TABLE DevicePeer ADD COLUMN name TEXT;
+        ALTER TABLE DevicePeer ADD COLUMN model TEXT;
+        UPDATE DevicePeer SET model='23A123';
+        UPDATE DevicePeer SET platform=2,name='Demo’s iPhone (2)' WHERE device_identifier IN ('other','tablet');
+        UPDATE DevicePeer SET platform=4,name='Demo’s iPhone (2)' WHERE device_identifier='mac';
+        """)
+        let fromPin = try scan(root,now:t+300,pin:deviceDigest("other")) { list in
+            precondition(list.count == 2 && list.filter{$0.selectable}.count == 1)
+        }
+        let tablet = try scan(root,now:t+300,pin:deviceDigest("tablet"))
+        precondition(tablet.spans == s.spans)
+        precondition(Set(fromPin.spans.map{$0.app}) == ["org.demo.other"])
+        print("PASS: selected iOS peer and tablet veto")
         let dest = root.appendingPathComponent("export")
         try save(s,in:dest)
         try save(s,in:dest)
@@ -66,6 +81,8 @@ func makeDB(_ url:URL, _ sql:String) {
         let rows = try report(s,args:["start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:05:00Z",
             "mac_active":[["2026-01-01T00:00:30Z","2026-01-01T00:01:30Z"],["2026-01-01T00:00:50Z","2026-01-01T00:01:20Z"]]],now:t+300)
         precondition(rows["combined_active_seconds"] as? Int == 90 && rows["overlap_seconds"] as? Int == 30)
+        let uncovered = try report(s,args:["start":"2026-01-01T00:03:00Z","end":"2026-01-01T00:05:00Z"],now:t+300)
+        precondition(uncovered["phone_seconds"] == nil)
         var skipped = 0
         for v in [true,false] {
             var corrupt = fixture(t,true,"org.test",v2:v)
